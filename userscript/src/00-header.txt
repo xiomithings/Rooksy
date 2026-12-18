@@ -1,0 +1,39 @@
+// ==UserScript==
+// @name         Rooksy - best move on any chess website (no AI)
+// @namespace    https://github.com/xiomithings/Rooksy
+// @version      2.2.0
+// @description  Reads the board of the page (any chess website), finds the move with Stockfish 19 or Patricia 5.1 (Aggressive) in your browser and draws the boxes and the arrow on the board. Human-Like mode, elo, fast checkmate, optional Auto move. The helper window opens by itself.
+// @author       Rooksy
+// @icon         data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAEzElEQVR42u1av0tjSxT+ZubeQIQYQ9YVGwNBVGL2rQHdV4gb97Xa+KOwUBTxD3jbuWCjCHZiKaiN2IiN/guWNvGBjY02Woa8JSomd+bOK3Tu5nqzvNU7MVm8BwaSm8OcyTfnfOfMmUsASLxhoXjjEgAQABAAEAAQABAAEAAQABAA8FbF0DEJIQSEEM9zKSWklL+k+1z9arovWvtbPwz58gBKKWzbRiaTwfr6OoQQoJRCCAHDMHB0dISNjQ0wxgAAQghMT09jYWEBlmU5zznnME0TOzs72Nvbc+nPzs5ibm4OnHMwxmDbNhhj+Pr1b5ye/uOsoS4AKNdsbW3F8PCw5/fLy0uXHgB0dXUhm81Wne/4+Nij39PTU3XuePydR7duHGBZFoQQjgeoHS2VSjAMA4bxw0y5VIYQApZlOc+Vfrlc9uqX3frKAzjnjUWCym0ppZBSgjGG+/t7cM5di729u3W5siI0xhhub289+nd3dy79SlsNA0A1bpBSIpvNYm1tzRXTg4ODkFKCUurRHxsbQ1tbm0t/aGjIo6/D9V0Z5aWDMSYByL++fJG2bUvOubRt2xk/k0qd5+orG9nPn11reOnQ4gFmKARCiCcvCyE8DE0p9ezmc/SllCCEwAyF6h8C6g9fXV05BGZZlmvBT11VSgkhxP9mlmr6tm3DMAyUy2VcX19XBf1VQwCApJRKAHJifEK+lkxMTLhs+xlaKkHGGIQQmJmZwdTUlMPqOkUIAUII9vf3sbu769hsmFLYb0VWL1va0qBKVc3NzVhaWoJhGN74JBWYS/UdII8fJKTzWe2LlA+8YFkWVldXUSwWtcS9Ng54ygeMMZnL5bTH/cnJiaSUaol77Wmw0jU551heXsbW1pbDD35jHwBWVlZc1aMuqdlxOB5/h+/f//Udq5RSRKNR5PP5mvBJTfsBk5OTiEQisG37IWcrg4/FjPSYrmAD+fDnb25ucHBwUFNSlbp5AIBMJBLa4j+ZTGrL+zXlgMpKrrunG7ZteyrD58Z/KBTChw8fcHFxofUAVLOmqFrkQP+AU8erM/5zB2MMlFL8+emT9hNgzQBQOXpgYEAbmP2Pc9Wi0KK6d18IAdM0kU6nHRb3C0AqlUI4HHbItKEBAIBEIoGOjg6H7f02Vtrb29HZ2VmTMNAKgNrtPz5+hGmazgHGj3DOQSlFX1+fb496FQ54IMB+Fx/okP7HORuaAxRJZTIZbe6q5lAeoJsIqc74t20b4XAYvb292gBQLp9KpRCNRrUToaETACklEokE2t6/h2VZ2naMc46WlhYkk0nkcjnn9qmhAFCMPTIyoq1h+VRGR0dxenraeB6gmh+xWAyxWAybm5u+UyDBj8OSmqupqQnxeByFQgGGYWi5HfJ9GtTVma2XbUPHAubn5zE+Pg7GGAzDqEnNrjyBCw7BBQ4PD7G9va0FBF+3Qt8Wv8l6yeLiou/boReHgEL+7OwM3d3dzv39a4h6/+D8/BzpdNqXF/gmwWpX2rUW0zQBAKVSqf5ZoFAoIJ/PO+8GvIaoK7JCoVD/LBCJRH7B9SvMEPLQ7PfG1OPzyiX9fHmEEHDOUSwWG7cp+juI7xCoVcp7bgcq8IBG6gcEAAQABAAEAAQABAAEAAQABAAEADS+/AcvG8DCDOg8lwAAAABJRU5ErkJggg==
+// @license      GPL-3.0-or-later
+// @match        *://*/*
+// @run-at       document-idle
+// @grant        GM_xmlhttpRequest
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        unsafeWindow
+// @connect      cdn.jsdelivr.net
+// @connect      unpkg.com
+// @connect      raw.githubusercontent.com
+// @connect      github.com
+// @connect      lichess.org
+// @downloadURL  https://raw.githubusercontent.com/xiomithings/Rooksy/main/userscript/rooksy.user.js
+// @updateURL    https://raw.githubusercontent.com/xiomithings/Rooksy/main/userscript/rooksy.user.js
+// ==/UserScript==
+
+/*
+ * Rooksy for websites.
+ *
+ *  - It reads the pieces from the page itself (the web page's own board), so nothing is screenshotted and no AI is used. It works
+ *    on chess.com and lichess.org and on other chess websites whose board is made of HTML/SVG pieces (not a canvas picture).
+ *  - Stockfish 19 (lite, WebAssembly, one thread, the build Chess.com sponsors) and Patricia 5.1 (built for the browser from
+ *    this project's repository) run IN YOUR BROWSER. They are downloaded once and kept in the browser.
+ *  - On YOUR turn the blue boxes and the arrow show the move. After you play it, the helper waits for your opponent.
+ *  - It never moves a piece for you and sends nothing about you anywhere. On a page without a chess board it does nothing.
+ *
+ * Fair play: use it for analysis, puzzles, practice and games against the computer. The big chess sites forbid engine help in
+ * games against other people.  Stockfish.js is GPL-3.0 (c) the Stockfish developers and Chess.com, LLC; Patricia is MIT (c) Adam Kulju.
+ */
+(function () {
+    'use strict';
+

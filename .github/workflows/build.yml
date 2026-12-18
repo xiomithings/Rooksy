@@ -1,0 +1,447 @@
+name: Build Rooksy APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Find the project (unzips it if you uploaded the .zip)
+        id: proj
+        shell: bash
+        run: |
+          set +e
+          echo "Files in the repository:"
+          ls -la
+          for z in ./*.zip; do
+            if [ -f "$z" ]; then echo "Unzipping $z"; unzip -q -o "$z" -d _project; fi
+          done
+          # A zip stores file times without a time zone, so files zipped on a computer ahead of UTC would look like they come from
+          # the FUTURE and make the native build (ninja) regenerate forever. Give every unzipped file the current time.
+          [ -d _project ] && find _project -type f -exec touch {} +
+          G=$(find . -name gradlew -not -path "./.git/*" | head -1)
+          if [ -z "$G" ]; then
+            echo "::error title=Project not found::No gradlew file found. Upload RooksyAndroid.zip (the original, not converted) to the repository, then run again."
+            exit 1
+          fi
+          echo "Found gradlew at: $G"
+          echo "dir=$(dirname "$G")" >> "$GITHUB_OUTPUT"
+
+      - name: Build Stockfish (the real engine) for Android - 64-bit and 32-bit phones
+        shell: bash
+        run: |
+          set -e
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-$(ls -d "$ANDROID_HOME"/ndk/* | sort -V | tail -1)}}"
+          echo "Using NDK: $NDK"
+          BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export PATH="$BIN:$PATH"
+          PROJ="$GITHUB_WORKSPACE/${{ steps.proj.outputs.dir }}"
+          git clone --depth 1 --branch sf_19 https://github.com/official-stockfish/Stockfish.git
+          echo "Stockfish source: official-stockfish/Stockfish tag sf_19, commit $(git -C Stockfish rev-parse HEAD)"
+          cd Stockfish/src
+          ok=0
+          for i in 1 2 3 4; do
+            rm -f *.nnue
+            make net || true
+            if ls *.nnue > /dev/null 2>&1 && [ -z "$(find . -maxdepth 1 -name '*.nnue' -size -1000k)" ]; then ok=1; break; fi
+            echo "Network files not complete, retrying ($i)"; sleep 15
+          done
+          [ "$ok" = 1 ] || { echo "::error::could not download the Stockfish network files"; exit 1; }
+          ls -la *.nnue
+          # build_sf <ARCH> <compiler prefix> <file name in the app> <app ABI folder>
+          # Built for Android 5 (API 21) so that the engine also runs on old phones; if that fails API 26, then the engine's own default (API 29).
+          build_sf() {
+            make clean
+            if ! make -j4 build ARCH="$1" COMP=ndk CXX="$2"21-clang++; then
+              echo "::warning::API 21 build of $1 failed, trying API 26"
+              make clean
+              if ! make -j4 build ARCH="$1" COMP=ndk CXX="$2"26-clang++; then
+                echo "::warning::API 26 build of $1 failed, using the default API"
+                make clean
+                make -j4 build ARCH="$1" COMP=ndk
+              fi
+            fi
+            file stockfish
+            "$BIN/llvm-readelf" -d stockfish | grep -E "NEEDED|Shared" || true
+            "$BIN/llvm-strip" stockfish
+            mkdir -p "$PROJ/app/src/main/jniLibs/$4"
+            cp stockfish "$PROJ/app/src/main/jniLibs/$4/$3"
+          }
+          # 64-bit phones: a fast build for phones with the ARM dot-product instructions, and a safe one for the rest
+          build_sf armv8-dotprod aarch64-linux-android libstockfish_dp.so arm64-v8a
+          build_sf armv8 aarch64-linux-android libstockfish.so arm64-v8a
+          # 32-bit phones (and 64-bit phones running 32-bit Android)
+          build_sf armv7-neon armv7a-linux-androideabi libstockfish.so armeabi-v7a
+          ls -la "$PROJ"/app/src/main/jniLibs/*
+          # Proof that the engine source is the untouched official one (nothing was patched).
+          if ! git -C "$GITHUB_WORKSPACE/Stockfish" diff --quiet; then
+            echo "::error::the Stockfish source was modified"; git -C "$GITHUB_WORKSPACE/Stockfish" status --short; exit 1
+          fi
+          echo "Stockfish source check: unmodified official sf_19"
+
+      - name: Second engine for the Engine Agent (Reckless, optional - the APK is built without it if this fails)
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -e
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-$(ls -d "$ANDROID_HOME"/ndk/* | sort -V | tail -1)}}"
+          BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          PROJ="$GITHUB_WORKSPACE/${{ steps.proj.outputs.dir }}"
+          git clone --depth 1 https://github.com/codedeliveryservice/Reckless.git
+          cd Reckless
+          git log -1 --format='Reckless commit %h %cd'
+          # 1. a normal build for this computer, only to check that it speaks UCI the way the app expects
+          RUSTFLAGS="-C target-cpu=native" CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+            cargo build --release --no-default-features --bin reckless
+          ls -la networks/ target/release/reckless
+          (printf 'uci\nsetoption name Threads value 1\nsetoption name Hash value 16\nsetoption name MultiPV value 3\nisready\nposition startpos\ngo movetime 1500\n'; sleep 3; \
+           printf 'position fen r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3\ngo movetime 400 searchmoves f1b5\n'; sleep 1.5; printf 'quit\n') \
+            | ./target/release/reckless > ../reckless_uci.txt || true
+          grep -E "^id name|^uciok|^readyok" ../reckless_uci.txt || true
+          echo "info lines with multipv: $(grep -c 'multipv' ../reckless_uci.txt)"
+          grep -E "^bestmove" ../reckless_uci.txt
+          grep -q "multipv 3" ../reckless_uci.txt || { echo "::error::Reckless did not report 3 lines"; exit 1; }
+          # 2. the build for 64-bit phones with the dot-product instructions
+          rustup target add aarch64-linux-android
+          export CC_aarch64_linux_android="$BIN/aarch64-linux-android26-clang"
+          export AR_aarch64_linux_android="$BIN/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$BIN/aarch64-linux-android26-clang"
+          RUSTFLAGS="-C target-feature=+dotprod" cargo build --release --no-default-features --bin reckless --target aarch64-linux-android
+          OUT=target/aarch64-linux-android/release/reckless
+          "$BIN/llvm-strip" "$OUT"
+          file "$OUT"
+          ls -la "$OUT"
+          SIZE=$(stat -c%s "$OUT")
+          if [ "$SIZE" -gt 140000000 ]; then echo "::warning::Reckless is $SIZE bytes - too big for the APK, leaving it out"; exit 0; fi
+          mkdir -p "$PROJ/app/src/main/jniLibs/arm64-v8a"
+          cp "$OUT" "$PROJ/app/src/main/jniLibs/arm64-v8a/libengdp_reckless.so"
+          ls -la "$PROJ/app/src/main/jniLibs/arm64-v8a"
+
+      - name: Patricia 5.1 for the Aggressive switch (attacking engine, MIT license, small - goes into EVERY APK; optional)
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -e
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-$(ls -d "$ANDROID_HOME"/ndk/* | sort -V | tail -1)}}"
+          BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          PROJ="$GITHUB_WORKSPACE/${{ steps.proj.outputs.dir }}"
+          git clone --depth 1 --branch 5.1 https://github.com/Adam-Kulju/Patricia.git
+          git -C Patricia log -1 --format='Patricia %h %cd (tag 5.1)'
+          head -3 Patricia/LICENSE
+          cd Patricia/engine
+          # 1. a plain build for this computer (no vector extensions: the same code path as the phones), only to check it speaks UCI the way the app expects
+          g++ -O2 -std=c++20 -ffast-math -pthread -x c++ src/patricia.cpp src/fathom/src/tbprobe.c -o patricia_check -lm
+          (printf 'uci\nsetoption name Threads value 1\nsetoption name Hash value 16\nsetoption name MultiPV value 3\nisready\nposition startpos\ngo movetime 1500\n'; sleep 3; printf 'quit\n') \
+            | ./patricia_check > ../../patricia_uci.txt || true
+          grep -E "^id name|^uciok|^readyok" ../../patricia_uci.txt || true
+          grep -E "^bestmove" ../../patricia_uci.txt
+          grep -q "multipv 3" ../../patricia_uci.txt || { echo "::error::Patricia did not report 3 lines"; exit 1; }
+          # 2. the 64-bit phone build (the network is built into the program, so it must be compiled from this folder)
+          # Android 5 (API 21) first so that it also runs on old phones; API 26 if that does not build
+          for API in 21 26; do
+            if "$BIN/aarch64-linux-android${API}-clang++" -O3 -std=c++20 -ffast-math -march=armv8-a -pthread -static-libstdc++ \
+                 -x c++ src/patricia.cpp src/fathom/src/tbprobe.c -o patricia_a64; then break; fi
+            echo "::warning::API $API build of Patricia (64-bit) failed"; rm -f patricia_a64
+          done
+          "$BIN/llvm-strip" patricia_a64
+          file patricia_a64
+          "$BIN/llvm-readelf" -d patricia_a64 | grep -E "NEEDED" || true
+          ls -la patricia_a64
+          mkdir -p "$PROJ/app/src/main/jniLibs/arm64-v8a"
+          cp patricia_a64 "$PROJ/app/src/main/jniLibs/arm64-v8a/libeng_patricia.so"
+          # 3. the 32-bit phone build (if this one fails only the 32-bit phones go without Patricia)
+          # Her hash-index line uses a 128-bit multiplication, which 32-bit compilers do not have. For THIS build only (a copy of the source), that one
+          # line is replaced by the same multiplication made from 64-bit parts (checked on 5 million random pairs: no difference). Nothing else is changed.
+          rm -rf src32 && cp -r src src32
+          python3 - <<'PY'
+          s = open("src32/utils.h").read()
+          a = "typedef unsigned __int128 uint128_t;"
+          b = "  return (uint128_t(hash) * uint128_t(TT_size)) >> 64;"
+          assert a in s and b in s, "the line to replace was not found"
+          s = s.replace(a, "")
+          s = s.replace(b, """  uint64_t x = hash, y = (uint64_t)TT_size;
+            uint64_t x_lo = (uint32_t)x, x_hi = x >> 32, y_lo = (uint32_t)y, y_hi = y >> 32;
+            uint64_t p0 = x_lo * y_lo, p1 = x_lo * y_hi, p2 = x_hi * y_lo, p3 = x_hi * y_hi;
+            uint64_t mid = (p0 >> 32) + (uint32_t)p1 + (uint32_t)p2;
+            return p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32);""")
+          open("src32/utils.h", "w").write(s)
+          PY
+          built32=0
+          for API in 21 26; do
+            if "$BIN/armv7a-linux-androideabi${API}-clang++" -O3 -std=c++20 -ffast-math -march=armv7-a -mfpu=neon -mfloat-abi=softfp -pthread -static-libstdc++ \
+                 -x c++ src32/patricia.cpp src32/fathom/src/tbprobe.c -o patricia_a32; then built32=1; break; fi
+            rm -f patricia_a32
+          done
+          if [ "$built32" = 1 ]; then
+            "$BIN/llvm-strip" patricia_a32
+            file patricia_a32
+            ls -la patricia_a32
+            mkdir -p "$PROJ/app/src/main/jniLibs/armeabi-v7a"
+            cp patricia_a32 "$PROJ/app/src/main/jniLibs/armeabi-v7a/libeng_patricia.so"
+          else
+            echo "::warning::Patricia for 32-bit phones could not be built"
+          fi
+
+      - name: Add the engines you put in the engines folder (optional)
+        shell: bash
+        run: |
+          PROJ="$GITHUB_WORKSPACE/${{ steps.proj.outputs.dir }}"
+          for pair in arm64:arm64-v8a arm32:armeabi-v7a; do
+            src="engines/${pair%%:*}"; dst="${pair##*:}"
+            [ -d "$src" ] || continue
+            for f in "$src"/*; do
+              [ -f "$f" ] || continue
+              case "$f" in *.md|*.txt) continue;; esac
+              n=$(basename "$f" | tr 'A-Z' 'a-z' | sed 's/[^a-z0-9]/_/g')
+              mkdir -p "$PROJ/app/src/main/jniLibs/$dst"
+              cp "$f" "$PROJ/app/src/main/jniLibs/$dst/libeng_$n.so"
+              echo "Added engine $f for $dst as libeng_$n.so"
+            done
+          done
+
+      - name: Stockfish for Windows PCs (optional - the PC app still works with its built-in engine if this fails)
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -e
+          # the Ubuntu mirrors sometimes fail for a moment (exit code 100): try the install up to 4 times
+          ok=0
+          for i in 1 2 3 4; do
+            if sudo apt-get update -qq && sudo apt-get install -y -qq g++-mingw-w64-x86-64-posix; then ok=1; break; fi
+            echo "::warning title=apt::apt-get failed (attempt $i of 4). Trying again in 20 seconds."; sleep 20
+          done
+          [ "$ok" = 1 ] || { echo "::error::could not install the MinGW compiler"; exit 1; }
+          which x86_64-w64-mingw32-c++-posix
+          mkdir -p "$GITHUB_WORKSPACE/desk-pack/engines"
+          cd Stockfish/src
+          for pair in x86-64-avx2:stockfish-avx2.exe x86-64-sse41-popcnt:stockfish-sse41.exe; do
+            arch="${pair%%:*}"; name="${pair##*:}"
+            make clean
+            make -j4 build ARCH="$arch" COMP=mingw
+            file stockfish.exe
+            x86_64-w64-mingw32-strip stockfish.exe
+            ls -la stockfish.exe
+            cp stockfish.exe "$GITHUB_WORKSPACE/desk-pack/engines/$name"
+          done
+          ls -la "$GITHUB_WORKSPACE/desk-pack/engines"
+
+      - name: Patricia 5.1 for Windows PCs (optional - goes into every Windows zip)
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -e
+          mkdir -p "$GITHUB_WORKSPACE/desk-pack/engines"
+          cd "$GITHUB_WORKSPACE/Patricia/engine"
+          CXXW=x86_64-w64-mingw32-g++-posix
+          which "$CXXW"
+          # AVX2 build (almost every PC since 2015) and a plain one for older PCs; the app uses the first one that starts
+          $CXXW -O3 -std=c++20 -ffast-math -march=x86-64-v3 -pthread -static -x c++ src/patricia.cpp src/fathom/src/tbprobe.c -o patricia.exe
+          x86_64-w64-mingw32-strip patricia.exe
+          file patricia.exe
+          ls -la patricia.exe
+          cp patricia.exe "$GITHUB_WORKSPACE/desk-pack/engines/patricia.exe"
+          $CXXW -O3 -std=c++20 -ffast-math -march=x86-64-v2 -pthread -static -x c++ src/patricia.cpp src/fathom/src/tbprobe.c -o patricia-sse.exe \
+            || echo "::warning::the plain Patricia for older PCs could not be built"
+          if [ -f patricia-sse.exe ]; then
+            x86_64-w64-mingw32-strip patricia-sse.exe
+            cp patricia-sse.exe "$GITHUB_WORKSPACE/desk-pack/engines/patricia-sse.exe"
+          fi
+          ls -la "$GITHUB_WORKSPACE/desk-pack/engines"
+
+      - name: Collect the PC app sources
+        shell: bash
+        run: |
+          set -e
+          PROJ="$GITHUB_WORKSPACE/${{ steps.proj.outputs.dir }}"
+          mkdir -p desk-pack/src desk-pack/engines
+          cp -r "$PROJ/app/src/main/java/com/chesshelper/overlay/core" desk-pack/src/core
+          cp -r "$PROJ/desktop/src/com" desk-pack/src/
+          mkdir -p desk-pack/src/com/chesshelper/overlay
+          mv desk-pack/src/core desk-pack/src/com/chesshelper/overlay/core
+          find desk-pack/src -name '*.java' | head -30
+          ls -la desk-pack/engines
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-pack
+          path: desk-pack
+          retention-days: 3
+
+      - name: Accept Android SDK licences
+        shell: bash
+        run: |
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+
+      - name: Build the APKs (one for 64-bit phones, one for 32-bit phones)
+        working-directory: ${{ steps.proj.outputs.dir }}
+        shell: bash
+        run: |
+          chmod +x gradlew
+          # Maven Central sometimes answers "429 Too Many Requests" or times out: only then, try the same build again (up to 4 times).
+          gw() {
+            local log="$RUNNER_TEMP/gw.$$.log" n=0
+            while :; do
+              n=$((n+1))
+              if ./gradlew "$@" > "$log" 2>&1; then cat "$log"; return 0; fi
+              cat "$log"
+              if [ "$n" -lt 4 ] && grep -q -E "Could not (resolve|GET|get resource)|status code 429|Too Many Requests|timed out|Connection reset" "$log"; then
+                echo "::warning title=Download::Gradle could not download a dependency (attempt $n of 4). Trying again in 60 seconds."
+                sleep 60
+                continue
+              fi
+              return 1
+            done
+          }
+          # The on-phone vision runtime (llama.cpp, a pinned release) is optional: try it for the 64-bit APK; when its native build
+          # fails, build the same APK without it (the app then says "the local model is not in this build"). Nothing else changes.
+          LOCAL=no
+          if git clone --depth 1 --branch b13156 https://github.com/ggml-org/llama.cpp.git "$RUNNER_TEMP/llama.cpp" > /dev/null 2>&1; then
+            rm -rf "$RUNNER_TEMP/llama.cpp/.git"              # a plain source copy: no git data that the build could keep touching
+            if gw assembleDebug --no-daemon --stacktrace -PbuildNumber=${{ github.run_number }} -PabiTarget=arm64-v8a -PllamaDir="$RUNNER_TEMP/llama.cpp" > "$RUNNER_TEMP/native.log" 2>&1; then
+              LOCAL=yes
+            else
+              echo "::warning title=Local model runtime::The on-phone model runtime failed to build, so the 64-bit APK is built without it. Last lines:"
+              grep -n -E "CMake Error|error:|error |FAILED:|undefined reference|ld: |fatal" "$RUNNER_TEMP/native.log" | cut -c1-400 | head -60 || true
+              echo "---- first 70 lines before the first ninja error"; N=$(grep -n "still dirty" "$RUNNER_TEMP/native.log" | head -1 | cut -d: -f1 || true); if [ -n "$N" ]; then sed -n "$((N>70?N-70:1)),${N}p" "$RUNNER_TEMP/native.log" | cut -c1-300; fi
+              echo "---- what went wrong (gradle)"; grep -n -A8 -E "What went wrong|Execution failed|Could not |OutOfMemory|Daemon|BUILD FAILED" "$RUNNER_TEMP/native.log" | cut -c1-400 | head -60 || true
+              echo "---- end of the native build output"; grep -n -B2 -A12 "FAILED:" "$RUNNER_TEMP/native.log" | cut -c1-400 | head -80 || true
+              echo "---- last 40 lines"; tail -40 "$RUNNER_TEMP/native.log" | cut -c1-300 || true
+            fi
+          else
+            echo "::warning title=Local model runtime::llama.cpp could not be downloaded, so the 64-bit APK is built without the on-phone model runtime."
+          fi
+          if [ "$LOCAL" = no ]; then
+            gw assembleDebug --no-daemon --stacktrace -PbuildNumber=${{ github.run_number }} -PabiTarget=arm64-v8a
+          fi
+          echo "Local model runtime in the 64-bit APK: $LOCAL"
+          cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/Rooksy-arm64.apk"
+          gw assembleDebug --no-daemon --stacktrace -PbuildNumber=${{ github.run_number }} -PabiTarget=armeabi-v7a
+          cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/Rooksy-arm32.apk"
+          ls -la "$GITHUB_WORKSPACE"/Rooksy-*.apk
+          echo "---- 64-bit APK"; unzip -l "$GITHUB_WORKSPACE/Rooksy-arm64.apk" | grep -E "lib/" || true
+          echo "---- 32-bit APK"; unzip -l "$GITHUB_WORKSPACE/Rooksy-arm32.apk" | grep -E "lib/" || true
+          A64="$GITHUB_WORKSPACE/Rooksy-arm64.apk"; A32="$GITHUB_WORKSPACE/Rooksy-arm32.apk"
+          unzip -l "$A64" | grep -q "lib/arm64-v8a/libstockfish_dp.so" || { echo "::error::fast Stockfish is missing from the 64-bit APK"; exit 1; }
+          unzip -l "$A64" | grep -q "lib/arm64-v8a/libstockfish.so" || { echo "::error::Stockfish is missing from the 64-bit APK"; exit 1; }
+          unzip -l "$A64" | grep -q "lib/armeabi-v7a/" && { echo "::error::32-bit files are inside the 64-bit APK"; exit 1; }
+          unzip -l "$A32" | grep -q "lib/armeabi-v7a/libstockfish.so" || { echo "::error::Stockfish is missing from the 32-bit APK"; exit 1; }
+          unzip -l "$A32" | grep -q "lib/arm64-v8a/" && { echo "::error::64-bit files are inside the 32-bit APK"; exit 1; }
+          for A in "$A64" "$A32"; do
+            if unzip -l "$A" | grep -q "libeng_patricia.so"; then echo "Patricia is in $(basename "$A")"; else echo "::error::Patricia is missing from $(basename "$A")"; exit 1; fi
+          done
+          if unzip -l "$A64" | grep -q "libchessllama.so"; then echo "Local model runtime is in the 64-bit APK"; else echo "Local model runtime: not in this build"; fi
+          if unzip -l "$A64" | grep -q "libengdp_reckless.so"; then echo "Engine Agent (Reckless) is in the 64-bit APK"; else echo "Engine Agent: no second engine in this build"; fi
+          # a structural check of every APK with the Android SDK's own tools (printed, never fatal)
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* 2>/dev/null | sort -V | tail -1)
+          for f in "$GITHUB_WORKSPACE"/Rooksy-*.apk; do
+            echo "==== $(basename "$f")  ($(du -h "$f" | cut -f1))"
+            "$BT/apksigner" verify --verbose "$f" 2>&1 | head -8 || true
+            "$BT/aapt2" dump badging "$f" 2>&1 | grep -E "^package|sdkVersion|native-code" | head -4 || true
+          done
+          true
+
+      - name: Add the website userscript as a text file (copy and paste it into Tampermonkey / Violentmonkey)
+        run: cp userscript/rooksy.user.js Rooksy-userscript.txt
+
+      - name: Publish the APKs to Releases (easy download on your phone)
+        if: github.ref == 'refs/heads/main'      # branches only test-build; a release is made from main
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: apk-${{ github.run_number }}
+          name: Rooksy APK ${{ github.run_number }}
+          body: |
+            **Website script (Tampermonkey / Violentmonkey, no AI):** works on any chess website and shows the boxes and the arrow on the page's own board.
+            - Link (open it and press Install): https://raw.githubusercontent.com/xiomithings/Rooksy/main/userscript/rooksy.user.js
+            - Or download **Rooksy-userscript.txt** from this page, copy all of it and paste it into a new script.
+            - Edge on Android cannot run userscripts as far as we know: use Firefox for Android with Tampermonkey or Violentmonkey.
+            - Human-Like also works with the Aggressive engine, and there is an opt-in **Auto move** button (OFF at the start, asks first; use it only against the computer, for practice or analysis).
+
+            Android app: this build also fixes the "Rooksy isn't responding" crash while the AI reads the screen.
+
+            Pick the file for your phone:
+            - **Rooksy-arm64.apk** - phones with a 64-bit processor (almost every phone made since 2017). Choose this one if unsure.
+            - **Rooksy-arm32.apk** - older or low-end phones, or phones running 32-bit Android.
+
+            For Windows PCs (64-bit):
+            - **Rooksy-Windows-portable.zip** - unzip it and run Rooksy.exe (nothing to install, Java is inside).
+            - **Rooksy-Setup.exe** - the same app as a normal installer (only there when the installer could be built).
+
+            Engines in every package: the official, unmodified Stockfish 19 (Normal) and Patricia 5.1 (MIT license, by Adam Kulju; Aggressive). The 64-bit APK also carries the optional Reckless engine for the Engine Agent when it could be built.
+
+            It is a practice helper, not a promise of a win. Using an engine against people is cheating.
+
+            "App not installed as package appears to be invalid": the file is complete and signed, so the phone's installer refused it. Download it again (a cut-off download is invalid too), keep a few GB free, allow "Install unknown apps" for your browser/file manager, and uninstall an older Rooksy first.
+            If Android says the app cannot be installed because of the processor type, take the other file.
+            If it says the app conflicts with an existing one, uninstall the old Rooksy first.
+            Every build uses ONE signing key, so later builds install over this one and keep your settings. The app can check for a newer build itself (once a day, can be turned off; it only opens this page).
+          files: |
+            Rooksy-arm64.apk
+            Rooksy-arm32.apk
+            Rooksy-userscript.txt
+
+  windows:
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: desktop-pack
+          path: pack
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Build the Windows app (.exe)
+        shell: bash
+        run: |
+          set -e
+          mkdir -p classes input
+          javac -encoding UTF-8 -d classes $(find pack/src -name '*.java')
+          # pictures of the app (logo, tutorial) go into the jar too
+          (cd pack/src && find com -type f \( -name '*.png' -o -name '*.ico' \) -exec cp --parents {} ../../classes/ \;)
+          printf 'Main-Class: com.chesshelper.desktop.DesktopApp\n' > manifest.txt
+          jar cfm input/chesshelper.jar manifest.txt -C classes .
+          mkdir -p input/engines
+          cp pack/engines/* input/engines/ 2>/dev/null || echo "no Windows Stockfish: the app will use its built-in engine"
+          ls -la input input/engines
+          # a portable folder with its own Java inside: unzip it and run Rooksy.exe
+          jpackage --type app-image --name Rooksy --input input --main-jar chesshelper.jar \
+            --icon pack/src/com/chesshelper/desktop/logo.ico --main-class com.chesshelper.desktop.DesktopApp --dest out --java-options "-Xmx768m"
+          ls -la out/Rooksy out/Rooksy/app
+          powershell -NoProfile -Command "Compress-Archive -Path out/Rooksy -DestinationPath Rooksy-Windows-portable.zip"
+          ls -la Rooksy-Windows-portable.zip
+
+      - name: Build the Windows installer (optional)
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -e
+          jpackage --type exe --name Rooksy-Setup --app-version 1.0 --input input --main-jar chesshelper.jar \
+            --icon pack/src/com/chesshelper/desktop/logo.ico --main-class com.chesshelper.desktop.DesktopApp --dest installer --java-options "-Xmx768m" \
+            --win-menu --win-shortcut --win-dir-chooser
+          ls -la installer
+          mv installer/*.exe Rooksy-Setup.exe
+
+      - name: Add the Windows files to the release
+        if: github.ref == 'refs/heads/main'      # branches only test-build; a release is made from main
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: apk-${{ github.run_number }}
+          files: |
+            Rooksy-Windows-portable.zip
+            Rooksy-Setup.exe
